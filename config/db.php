@@ -4,9 +4,9 @@ if (session_status() === PHP_SESSION_NONE) {
 }
 
 define('DB_HOST', 'localhost');
-define('DB_NAME', 'lm_portal');
+define('DB_NAME', 'u857060478_lm_portal');
 define('DB_USER', 'root');
-define('DB_PASS', '');
+define('DB_PASS', 'Dkyp1234#');
 
 try {
     $pdo = new PDO(
