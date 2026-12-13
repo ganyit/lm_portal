@@ -1,0 +1,33 @@
+body {
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+}
+.kpi-card {
+    border: none;
+    border-radius: 12px;
+    transition: transform 0.15s ease;
+}
+.kpi-card:hover {
+    transform: translateY(-2px);
+}
+.matrix-table th, .matrix-table td {
+    white-space: nowrap;
+    vertical-align: middle;
+    font-size: 0.875rem;
+}
+.sticky-col {
+    position: sticky;
+    left: 0;
+    background-color: #fff;
+    z-index: 2;
+    border-right: 2px solid #dee2e6 !important;
+}
+thead .sticky-col {
+    background-color: #212529;
+    z-index: 3;
+}
+.num-input {
+    width: 95px;
+    text-align: right;
+    padding: 2px 6px;
+    font-size: 0.85rem;
+}
