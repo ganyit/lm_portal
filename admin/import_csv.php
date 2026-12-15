@@ -1,7 +1,9 @@
 <?php
 require_once 'config/db.php';
 require_once 'includes/auth.php';
+require_once 'includes/audit.php';
 $authUser = requirePageAccess($pdo, 'import_csv.php');
+ensureAuditSchema($pdo);
 
 $ay = getActiveAcademicYear($pdo);
 $ayLabel = getAcademicYearLabel($pdo, $ay);
@@ -31,8 +33,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_FILES['csv_file'])) {
                 $del->execute([$ay]);
             }
             $insert = $pdo->prepare("
-                INSERT INTO students (academic_year, s_no, student_name, class_name, agreed_fee, term1, term2, term3, franchisee_fee)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO students (
+                    academic_year, s_no, student_name, class_name, agreed_fee, term1, term2, term3, franchisee_fee,
+                    created_by, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
             ");
             $count = 0;
             $rowIdx = 0;
@@ -64,8 +68,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_FILES['csv_file'])) {
                     cleanNum($row[4] ?? 0),
                     cleanNum($row[5] ?? 0),
                     cleanNum($row[6] ?? 0),
-                    cleanNum($row[7] ?? 0)
+                    cleanNum($row[7] ?? 0),
+                    $authUser['username']
                 ]);
+                recordAuditLog($pdo, $ay, 'student_fee', (int)$pdo->lastInsertId(), 'imported', "Imported from CSV ({$cls})", $authUser['username']);
                 $count++;
             }
             fclose($handle);

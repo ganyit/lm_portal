@@ -1,7 +1,9 @@
 <?php
 require_once 'config/db.php';
 require_once 'includes/auth.php';
+require_once 'includes/audit.php';
 $authUser = requirePageAccess($pdo, 'fees.php');
+ensureAuditSchema($pdo);
 
 $ay = getActiveAcademicYear($pdo);
 $ayLabel = getAcademicYearLabel($pdo, $ay);
@@ -33,23 +35,63 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_term_deadlines']
 
 // Update Student Fee Row
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update_fee'])) {
-    $clsVal = trim($_POST['class_name'] ?? 'DR');
-    $stmt = $pdo->prepare("
-        UPDATE students
-        SET class_name = :cls, agreed_fee = :agreed, term1 = :t1, term2 = :t2, term3 = :t3, franchisee_fee = :ff
-        WHERE id = :id AND academic_year = :ay
-    ");
-    $stmt->execute([
-        ':cls'    => $clsVal !== '' ? $clsVal : 'DR',
-        ':agreed' => (float)$_POST['agreed_fee'],
-        ':t1'     => (float)$_POST['term1'],
-        ':t2'     => (float)$_POST['term2'],
-        ':t3'     => (float)$_POST['term3'],
-        ':ff'     => (float)$_POST['franchisee_fee'],
-        ':id'     => (int)$_POST['student_id'],
-        ':ay'     => $ay
-    ]);
-    $message = "Student fee record updated!";
+    $studentId = (int)($_POST['student_id'] ?? 0);
+    $curStmt = $pdo->prepare("SELECT * FROM students WHERE id = ? AND academic_year = ? LIMIT 1");
+    $curStmt->execute([$studentId, $ay]);
+    $existingStu = $curStmt->fetch();
+
+    if ($existingStu) {
+        $clsVal = trim($_POST['class_name'] ?? 'DR');
+        $newCls = $clsVal !== '' ? $clsVal : 'DR';
+        $newAgreed = (float)($_POST['agreed_fee'] ?? 0);
+        $newT1 = (float)($_POST['term1'] ?? 0);
+        $newT2 = (float)($_POST['term2'] ?? 0);
+        $newT3 = (float)($_POST['term3'] ?? 0);
+        $newFF = (float)($_POST['franchisee_fee'] ?? 0);
+
+        $changes = [];
+        if ($existingStu['class_name'] !== $newCls) {
+            $changes[] = "Class: {$existingStu['class_name']} → {$newCls}";
+        }
+        $numFields = [
+            'agreed_fee' => ['Agreed Fee', $newAgreed],
+            'term1' => ['Term 1', $newT1],
+            'term2' => ['Term 2', $newT2],
+            'term3' => ['Term 3', $newT3],
+            'franchisee_fee' => ['Franchisee Fee', $newFF],
+        ];
+        foreach ($numFields as $col => [$label, $newVal]) {
+            $oldVal = (float)$existingStu[$col];
+            if (abs($oldVal - $newVal) >= 0.005) {
+                $changes[] = "{$label}: " . formatINR($oldVal) . " → " . formatINR($newVal);
+            }
+        }
+
+        if (!empty($changes)) {
+            $username = $authUser['username'];
+            $stmt = $pdo->prepare("
+                UPDATE students
+                SET class_name = :cls, agreed_fee = :agreed, term1 = :t1, term2 = :t2, term3 = :t3, franchisee_fee = :ff,
+                    updated_by = :uby, updated_at = NOW()
+                WHERE id = :id AND academic_year = :ay
+            ");
+            $stmt->execute([
+                ':cls'    => $newCls,
+                ':agreed' => $newAgreed,
+                ':t1'     => $newT1,
+                ':t2'     => $newT2,
+                ':t3'     => $newT3,
+                ':ff'     => $newFF,
+                ':uby'    => $username,
+                ':id'     => $studentId,
+                ':ay'     => $ay
+            ]);
+            recordAuditLog($pdo, $ay, 'student_fee', $studentId, 'edited', implode('; ', $changes), $username);
+            $message = "Student fee record updated for " . htmlspecialchars($existingStu['student_name']) . "!";
+        } else {
+            $message = "No changes detected for " . htmlspecialchars($existingStu['student_name']) . ".";
+        }
+    }
 }
 
 // Add Student
@@ -61,21 +103,41 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add_student'])) {
     $maxSno->execute([$className, $ay]);
     $nextSno = (int)$maxSno->fetchColumn() + 1;
 
+    $studentName = trim($_POST['student_name'] ?? '');
+    $agreedFee = (float)($_POST['agreed_fee'] ?? 0);
+    $term1 = (float)($_POST['term1'] ?? 0);
+    $term2 = (float)($_POST['term2'] ?? 0);
+    $term3 = (float)($_POST['term3'] ?? 0);
+    $franchiseeFee = (float)($_POST['franchisee_fee'] ?? 0);
+    $username = $authUser['username'];
+
     $stmt = $pdo->prepare("
-        INSERT INTO students (academic_year, s_no, student_name, class_name, agreed_fee, term1, term2, term3, franchisee_fee)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO students (
+            academic_year, s_no, student_name, class_name, agreed_fee, term1, term2, term3, franchisee_fee,
+            created_by, created_at, updated_by, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?, NOW())
     ");
     $stmt->execute([
         $ay,
         $nextSno,
-        trim($_POST['student_name']),
+        $studentName,
         $className,
-        (float)$_POST['agreed_fee'],
-        (float)$_POST['term1'],
-        (float)$_POST['term2'],
-        (float)$_POST['term3'],
-        (float)$_POST['franchisee_fee']
+        $agreedFee,
+        $term1,
+        $term2,
+        $term3,
+        $franchiseeFee,
+        $username,
+        $username
     ]);
+    $newStuId = (int)$pdo->lastInsertId();
+    $summary = "Added in class {$className} • Agreed: " . formatINR($agreedFee)
+        . ", T1: " . formatINR($term1)
+        . ", T2: " . formatINR($term2)
+        . ", T3: " . formatINR($term3)
+        . ", Franchisee: " . formatINR($franchiseeFee);
+    recordAuditLog($pdo, $ay, 'student_fee', $newStuId, 'added', $summary, $username);
+
     $message = "New student added to class " . htmlspecialchars($className) . " (" . htmlspecialchars($ayLabel) . ")";
 }
 
@@ -110,6 +172,8 @@ $sql .= " ORDER BY FIELD(class_name, 'DR','EW-A','EW-B','RTF1-A','RTF1-B','RTF2'
 $stmt = $pdo->prepare($sql);
 $stmt->execute($params);
 $students = $stmt->fetchAll();
+
+$auditMap = fetchAuditLogsMap($pdo, $ay, 'student_fee');
 
 include 'includes/header.php';
 ?>
@@ -190,12 +254,23 @@ include 'includes/header.php';
             <label class="form-label small fw-semibold mb-1">Search Student</label>
             <input type="text" name="q" value="<?= htmlspecialchars($search) ?>" class="form-control form-control-sm" placeholder="Enter student name...">
         </div>
-        <div class="col-md-3">
-            <button type="submit" class="btn btn-dark btn-sm"><i class="bi bi-search me-1"></i>Filter</button>
-            <a href="<?= ayUrl('fees.php', [], $ay) ?>" class="btn btn-outline-secondary btn-sm">Reset</a>
+        <div class="col-md-5 d-flex justify-content-between align-items-center gap-2">
+            <div>
+                <button type="submit" class="btn btn-dark btn-sm"><i class="bi bi-search me-1"></i>Filter</button>
+                <a href="<?= ayUrl('fees.php', [], $ay) ?>" class="btn btn-outline-secondary btn-sm">Reset</a>
+            </div>
+            <div class="form-check form-switch mb-0">
+                <input class="form-check-input" type="checkbox" id="toggleFeeTracker" checked>
+                <label class="form-check-label small fw-semibold" for="toggleFeeTracker">Show Added/Edited Tracker</label>
+            </div>
         </div>
     </div>
 </form>
+
+<!-- Row forms placed outside table to preserve valid HTML5 table structure -->
+<?php foreach ($students as $st): ?>
+    <form id="fee-form-<?= (int)$st['id'] ?>" method="POST" class="d-none"></form>
+<?php endforeach; ?>
 
 <div class="card shadow-sm border-0">
     <div class="table-responsive">
@@ -211,6 +286,7 @@ include 'includes/header.php';
                     <th class="text-end">Term 3</th>
                     <th class="text-end">Franchisee Fee</th>
                     <th class="text-end">Balance</th>
+                    <th class="audit-col">Added / Edited By</th>
                     <th class="text-center">Action</th>
                 </tr>
             </thead>
@@ -218,6 +294,8 @@ include 'includes/header.php';
                 <?php
                 $sumAgreed = $sumT1 = $sumT2 = $sumT3 = $sumFF = $sumBal = 0;
                 foreach ($students as $st):
+                    $stuId = (int)$st['id'];
+                    $formId = 'fee-form-' . $stuId;
                     $paid = $st['term1'] + $st['term2'] + $st['term3'];
                     $bal = $st['agreed_fee'] - $paid;
                     $sumAgreed += $st['agreed_fee'];
@@ -226,33 +304,66 @@ include 'includes/header.php';
                     $sumT3 += $st['term3'];
                     $sumFF += $st['franchisee_fee'];
                     $sumBal += $bal;
+
+                    $rowLogs = $auditMap[$stuId] ?? [];
+                    $logCount = count($rowLogs);
+                    $createdBy = trim((string)($st['created_by'] ?? ''));
+                    $updatedBy = trim((string)($st['updated_by'] ?? ''));
+                    $createdFmt = formatAuditTimestamp($st['created_at'] ?? null);
+                    $updatedFmt = formatAuditTimestamp($st['updated_at'] ?? null);
                 ?>
                 <tr>
-                    <form method="POST">
-                        <input type="hidden" name="student_id" value="<?= (int)$st['id'] ?>">
-                        <td><?= (int)$st['s_no'] ?></td>
-                        <td class="fw-semibold"><?= htmlspecialchars($st['student_name']) ?></td>
-                        <td class="p-1">
-                            <select name="class_name" class="form-select form-select-sm" style="width:105px;">
-                                <?php foreach ($allClasses as $cls): ?>
-                                    <option value="<?= htmlspecialchars($cls) ?>" <?= $st['class_name'] === $cls ? 'selected' : '' ?>>
-                                        <?= htmlspecialchars($cls) ?>
-                                    </option>
-                                <?php endforeach; ?>
-                            </select>
-                        </td>
-                        <td class="p-1"><input type="number" name="agreed_fee" value="<?= (float)$st['agreed_fee'] ?>" class="form-control form-control-sm num-input"></td>
-                        <td class="p-1"><input type="number" name="term1" value="<?= (float)$st['term1'] ?>" class="form-control form-control-sm num-input"></td>
-                        <td class="p-1"><input type="number" name="term2" value="<?= (float)$st['term2'] ?>" class="form-control form-control-sm num-input"></td>
-                        <td class="p-1"><input type="number" name="term3" value="<?= (float)$st['term3'] ?>" class="form-control form-control-sm num-input"></td>
-                        <td class="p-1"><input type="number" name="franchisee_fee" value="<?= (float)$st['franchisee_fee'] ?>" class="form-control form-control-sm num-input"></td>
-                        <td class="text-end fw-bold <?= $bal > 0 ? 'text-danger' : ($bal < 0 ? 'text-info' : 'text-success') ?>">
-                            <?= formatINR($bal) ?>
-                        </td>
-                        <td class="text-center">
-                            <button type="submit" name="update_fee" class="btn btn-sm btn-outline-primary py-0 px-2">Save</button>
-                        </td>
-                    </form>
+                    <td>
+                        <input type="hidden" form="<?= $formId ?>" name="student_id" value="<?= $stuId ?>">
+                        <?= (int)$st['s_no'] ?>
+                    </td>
+                    <td class="fw-semibold"><?= htmlspecialchars($st['student_name']) ?></td>
+                    <td class="p-1">
+                        <select form="<?= $formId ?>" name="class_name" class="form-select form-select-sm" style="width:105px;">
+                            <?php foreach ($allClasses as $cls): ?>
+                                <option value="<?= htmlspecialchars($cls) ?>" <?= $st['class_name'] === $cls ? 'selected' : '' ?>>
+                                    <?= htmlspecialchars($cls) ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </td>
+                    <td class="p-1"><input form="<?= $formId ?>" type="number" step="0.01" name="agreed_fee" value="<?= (float)$st['agreed_fee'] ?>" class="form-control form-control-sm num-input"></td>
+                    <td class="p-1"><input form="<?= $formId ?>" type="number" step="0.01" name="term1" value="<?= (float)$st['term1'] ?>" class="form-control form-control-sm num-input"></td>
+                    <td class="p-1"><input form="<?= $formId ?>" type="number" step="0.01" name="term2" value="<?= (float)$st['term2'] ?>" class="form-control form-control-sm num-input"></td>
+                    <td class="p-1"><input form="<?= $formId ?>" type="number" step="0.01" name="term3" value="<?= (float)$st['term3'] ?>" class="form-control form-control-sm num-input"></td>
+                    <td class="p-1"><input form="<?= $formId ?>" type="number" step="0.01" name="franchisee_fee" value="<?= (float)$st['franchisee_fee'] ?>" class="form-control form-control-sm num-input"></td>
+                    <td class="text-end fw-bold <?= $bal > 0 ? 'text-danger' : ($bal < 0 ? 'text-info' : 'text-success') ?>">
+                        <?= formatINR($bal) ?>
+                    </td>
+                    <td class="audit-col text-nowrap">
+                        <div class="d-flex align-items-center justify-content-between gap-2">
+                            <div class="lh-sm" style="font-size:0.75rem;">
+                                <?php if ($updatedBy !== ''): ?>
+                                    <div><span class="text-muted">Edited:</span> <strong><?= htmlspecialchars($updatedBy) ?></strong></div>
+                                    <?php if ($updatedFmt !== ''): ?>
+                                        <div class="text-muted"><?= htmlspecialchars($updatedFmt) ?></div>
+                                    <?php endif; ?>
+                                <?php elseif ($createdBy !== ''): ?>
+                                    <div><span class="text-muted">Added:</span> <strong><?= htmlspecialchars($createdBy) ?></strong></div>
+                                    <?php if ($createdFmt !== ''): ?>
+                                        <div class="text-muted"><?= htmlspecialchars($createdFmt) ?></div>
+                                    <?php endif; ?>
+                                <?php else: ?>
+                                    <span class="text-muted fst-italic">Not tracked yet</span>
+                                <?php endif; ?>
+                            </div>
+                            <button type="button"
+                                    class="btn btn-sm btn-outline-secondary py-0 px-1 audit-history-btn"
+                                    data-entity-id="<?= $stuId ?>"
+                                    data-entity-title="<?= htmlspecialchars($st['student_name'] . ' (' . $st['class_name'] . ')') ?>"
+                                    title="View fee change history">
+                                <i class="bi bi-clock-history"></i><?php if ($logCount > 0): ?> <span class="ms-1"><?= $logCount ?></span><?php endif; ?>
+                            </button>
+                        </div>
+                    </td>
+                    <td class="text-center">
+                        <button form="<?= $formId ?>" type="submit" name="update_fee" class="btn btn-sm btn-outline-primary py-0 px-2">Save</button>
+                    </td>
                 </tr>
                 <?php endforeach; ?>
             </tbody>
@@ -265,6 +376,7 @@ include 'includes/header.php';
                     <td class="text-end"><?= formatINR($sumT3) ?></td>
                     <td class="text-end"><?= formatINR($sumFF) ?></td>
                     <td class="text-end"><?= formatINR($sumBal) ?></td>
+                    <td class="audit-col"></td>
                     <td></td>
                 </tr>
             </tfoot>
@@ -320,5 +432,97 @@ include 'includes/header.php';
         </form>
     </div>
 </div>
+
+<!-- Row Edit History Modal -->
+<div class="modal fade" id="auditHistoryModal" tabindex="-1">
+    <div class="modal-dialog modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <div>
+                    <h5 class="modal-title mb-0"><i class="bi bi-clock-history me-2 text-primary"></i>Student Fee Activity History</h5>
+                    <div class="text-muted small" id="auditModalSubtitle"></div>
+                </div>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div id="auditHistoryBody" class="d-flex flex-column gap-2"></div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+    const auditMap = <?= json_encode($auditMap, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) ?>;
+
+    // Show/Hide Tracker toggle
+    const trackerToggle = document.getElementById('toggleFeeTracker');
+    const trackerKey = 'lm_show_fee_tracker';
+    function applyTrackerVisibility(visible) {
+        document.querySelectorAll('.audit-col').forEach(el => {
+            el.classList.toggle('d-none', !visible);
+        });
+    }
+    const savedPref = localStorage.getItem(trackerKey);
+    if (savedPref !== null) {
+        trackerToggle.checked = savedPref === '1';
+    }
+    applyTrackerVisibility(trackerToggle.checked);
+    trackerToggle.addEventListener('change', () => {
+        localStorage.setItem(trackerKey, trackerToggle.checked ? '1' : '0');
+        applyTrackerVisibility(trackerToggle.checked);
+    });
+
+    // Audit History Modal
+    const auditModal = new bootstrap.Modal(document.getElementById('auditHistoryModal'));
+    const auditSubtitle = document.getElementById('auditModalSubtitle');
+    const auditBody = document.getElementById('auditHistoryBody');
+
+    document.querySelectorAll('.audit-history-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const eid = btn.dataset.entityId;
+            const logs = auditMap[eid] || [];
+            auditSubtitle.textContent = btn.dataset.entityTitle + ' (AY <?= htmlspecialchars($ayLabel, ENT_QUOTES) ?>)';
+            auditBody.innerHTML = '';
+
+            if (logs.length === 0) {
+                const empty = document.createElement('div');
+                empty.className = 'text-muted small fst-italic py-3 text-center';
+                empty.textContent = 'No tracked edits recorded for this student row yet.';
+                auditBody.appendChild(empty);
+            } else {
+                logs.forEach(log => {
+                    const card = document.createElement('div');
+                    card.className = 'border rounded p-2 bg-light';
+
+                    const top = document.createElement('div');
+                    top.className = 'd-flex justify-content-between align-items-center mb-1';
+
+                    const who = document.createElement('span');
+                    who.className = 'small fw-semibold';
+                    who.textContent = (log.action_type || 'edited').toUpperCase() + ' by ' + (log.performed_by || 'Unknown');
+
+                    const when = document.createElement('span');
+                    when.className = 'text-muted';
+                    when.style.fontSize = '0.75rem';
+                    when.textContent = log.performed_at_fmt || '';
+
+                    top.appendChild(who);
+                    top.appendChild(when);
+
+                    const details = document.createElement('div');
+                    details.className = 'small text-dark';
+                    details.textContent = log.details || '';
+
+                    card.appendChild(top);
+                    card.appendChild(details);
+                    auditBody.appendChild(card);
+                });
+            }
+            auditModal.show();
+        });
+    });
+});
+</script>
 
 <?php include 'includes/footer.php'; ?>

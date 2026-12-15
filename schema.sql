@@ -8,7 +8,10 @@ CREATE TABLE IF NOT EXISTS `expense_categories` (
   `s_no` INT NOT NULL,
   `name` VARCHAR(150) NOT NULL,
   `is_salary_sync` TINYINT(1) DEFAULT 0,
-  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  `created_by` VARCHAR(100) DEFAULT NULL,
+  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  `updated_by` VARCHAR(100) DEFAULT NULL,
+  `updated_at` TIMESTAMP NULL DEFAULT NULL
 ) ENGINE=InnoDB;
 
 -- 2. Monthly Expenses (Apr-26 to Mar-27)
@@ -18,6 +21,10 @@ CREATE TABLE IF NOT EXISTS `monthly_expenses` (
   `month_code` VARCHAR(10) NOT NULL, -- Apr-26 .. Mar-27
   `amount` DECIMAL(12,2) DEFAULT 0.00,
   `notes` VARCHAR(255) DEFAULT NULL,
+  `created_by` VARCHAR(100) DEFAULT NULL,
+  `created_at` TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_by` VARCHAR(100) DEFAULT NULL,
+  `updated_at` TIMESTAMP NULL DEFAULT NULL,
   UNIQUE KEY `uniq_cat_month` (`category_id`, `month_code`),
   FOREIGN KEY (`category_id`) REFERENCES `expense_categories`(`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB;
@@ -50,7 +57,11 @@ CREATE TABLE IF NOT EXISTS `students` (
   `term1` DECIMAL(10,2) DEFAULT 0.00,
   `term2` DECIMAL(10,2) DEFAULT 0.00,
   `term3` DECIMAL(10,2) DEFAULT 0.00,
-  `franchisee_fee` DECIMAL(10,2) DEFAULT 0.00
+  `franchisee_fee` DECIMAL(10,2) DEFAULT 0.00,
+  `created_by` VARCHAR(100) DEFAULT NULL,
+  `created_at` TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_by` VARCHAR(100) DEFAULT NULL,
+  `updated_at` TIMESTAMP NULL DEFAULT NULL
 ) ENGINE=InnoDB;
 
 -- 6. Misc Budgets & Reference Rates
@@ -275,4 +286,17 @@ CREATE TABLE IF NOT EXISTS `expense_comments` (
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_exp_comment_lookup` (`academic_year`, `category_id`, `month_code`),
   FOREIGN KEY (`category_id`) REFERENCES `expense_categories`(`id`) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+-- 10. Row-Level Audit Trail (Expenses & Student Fees)
+CREATE TABLE IF NOT EXISTS `audit_logs` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `academic_year` VARCHAR(20) NOT NULL DEFAULT '26-27',
+  `entity_type` VARCHAR(40) NOT NULL,
+  `entity_id` INT NOT NULL,
+  `action_type` VARCHAR(20) NOT NULL,
+  `details` TEXT NOT NULL,
+  `performed_by` VARCHAR(100) NOT NULL DEFAULT '',
+  `performed_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_audit_lookup` (`entity_type`, `entity_id`, `academic_year`)
 ) ENGINE=InnoDB;

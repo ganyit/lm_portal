@@ -1,7 +1,9 @@
 <?php
 require_once 'config/db.php';
 require_once 'includes/auth.php';
+require_once 'includes/audit.php';
 $authUser = requirePageAccess($pdo, 'expenses.php');
+ensureAuditSchema($pdo);
 
 $ay = getActiveAcademicYear($pdo);
 $ayLabel = getAcademicYearLabel($pdo, $ay);
@@ -91,17 +93,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['ajax_action'])) {
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_matrix'])) {
-    $upsert = $pdo->prepare("
-        INSERT INTO monthly_expenses (academic_year, category_id, month_code, amount)
-        VALUES (:ay, :cat_id, :month_code, :amount)
-        ON DUPLICATE KEY UPDATE amount = VALUES(amount)
+    $existingStmt = $pdo->prepare("SELECT category_id, month_code, amount FROM monthly_expenses WHERE academic_year = ?");
+    $existingStmt->execute([$ay]);
+    $existingMatrix = [];
+    foreach ($existingStmt->fetchAll() as $er) {
+        $existingMatrix[(int)$er['category_id']][$er['month_code']] = (float)$er['amount'];
+    }
+
+    $insertCell = $pdo->prepare("
+        INSERT INTO monthly_expenses (academic_year, category_id, month_code, amount, created_by, created_at, updated_by, updated_at)
+        VALUES (:ay, :cat_id, :month_code, :amount, :cby, NOW(), :uby, NOW())
     ");
+    $updateCell = $pdo->prepare("
+        UPDATE monthly_expenses
+        SET amount = :amount, updated_by = :uby, updated_at = NOW()
+        WHERE academic_year = :ay AND category_id = :cat_id AND month_code = :month_code
+    ");
+    $touchCategory = $pdo->prepare("
+        UPDATE expense_categories SET updated_by = ?, updated_at = NOW() WHERE id = ? AND academic_year = ?
+    ");
+
+    $username = $authUser['username'];
+    $changedRowsCount = 0;
 
     if (!empty($_POST['exp']) && is_array($_POST['exp'])) {
         $pdo->beginTransaction();
         try {
-            foreach ($_POST['exp'] as $catId => $monthArr) {
-                if (!is_array($monthArr)) {
+            $changesByCat = [];
+            foreach ($_POST['exp'] as $catIdRaw => $monthArr) {
+                $catId = (int)$catIdRaw;
+                if (!is_array($monthArr) || $catId <= 0) {
                     continue;
                 }
                 foreach ($monthArr as $mCode => $val) {
@@ -109,21 +130,51 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_matrix'])) {
                         continue;
                     }
                     $cleanVal = (float)str_replace(',', '', (string)$val);
-                    $upsert->execute([
-                        ':ay' => $ay,
-                        ':cat_id' => (int)$catId,
-                        ':month_code' => $mCode,
-                        ':amount' => $cleanVal
-                    ]);
+                    $hadRow = isset($existingMatrix[$catId]) && array_key_exists($mCode, $existingMatrix[$catId]);
+                    $oldVal = $hadRow ? $existingMatrix[$catId][$mCode] : 0.0;
+
+                    if (!$hadRow) {
+                        if (abs($cleanVal) < 0.005) {
+                            continue;
+                        }
+                        $insertCell->execute([
+                            ':ay' => $ay,
+                            ':cat_id' => $catId,
+                            ':month_code' => $mCode,
+                            ':amount' => $cleanVal,
+                            ':cby' => $username,
+                            ':uby' => $username,
+                        ]);
+                        $changesByCat[$catId][] = "$mCode: ₹0 → " . formatINR($cleanVal);
+                    } elseif (abs($oldVal - $cleanVal) >= 0.005) {
+                        $updateCell->execute([
+                            ':amount' => $cleanVal,
+                            ':uby' => $username,
+                            ':ay' => $ay,
+                            ':cat_id' => $catId,
+                            ':month_code' => $mCode,
+                        ]);
+                        $changesByCat[$catId][] = "$mCode: " . formatINR($oldVal) . " → " . formatINR($cleanVal);
+                    }
                 }
             }
+
+            foreach ($changesByCat as $catId => $diffList) {
+                $touchCategory->execute([$username, $catId, $ay]);
+                recordAuditLog($pdo, $ay, 'expense_row', $catId, 'edited', implode('; ', $diffList), $username);
+                $changedRowsCount++;
+            }
+
             $pdo->commit();
         } catch (Throwable $e) {
             $pdo->rollBack();
             throw $e;
         }
     }
-    $message = "Monthly expenses updated for AY " . htmlspecialchars($ayLabel) . "!";
+
+    $message = $changedRowsCount > 0
+        ? "Monthly expenses updated for AY " . htmlspecialchars($ayLabel) . " ($changedRowsCount row(s) changed)."
+        : "No amount changes detected.";
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add_category'])) {
@@ -132,8 +183,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add_category'])) {
         $maxStmt = $pdo->prepare("SELECT COALESCE(MAX(s_no), 0) FROM expense_categories WHERE academic_year = ?");
         $maxStmt->execute([$ay]);
         $maxSno = (int)$maxStmt->fetchColumn();
-        $stmt = $pdo->prepare("INSERT INTO expense_categories (academic_year, s_no, name) VALUES (?, ?, ?)");
-        $stmt->execute([$ay, $maxSno + 1, $catName]);
+
+        $username = $authUser['username'];
+        $stmt = $pdo->prepare("
+            INSERT INTO expense_categories (academic_year, s_no, name, created_by, updated_by, updated_at)
+            VALUES (?, ?, ?, ?, ?, NOW())
+        ");
+        $stmt->execute([$ay, $maxSno + 1, $catName, $username, $username]);
+        $newCatId = (int)$pdo->lastInsertId();
+        recordAuditLog($pdo, $ay, 'expense_row', $newCatId, 'added', 'Added expense category: ' . $catName, $username);
+
         $message = "Added new expense category: " . htmlspecialchars($catName);
     }
 }
@@ -168,13 +227,15 @@ foreach ($cmtStmt->fetchAll() as $cRow) {
     ];
 }
 
+$auditMap = fetchAuditLogsMap($pdo, $ay, 'expense_row');
+
 include 'includes/header.php';
 ?>
 
 <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
     <div>
         <h3 class="fw-bold mb-0">Monthly Expenses Matrix <span class="badge bg-primary-subtle text-primary fs-6">AY <?= htmlspecialchars($ayLabel) ?></span></h3>
-        <p class="text-muted small mb-0">Academic year expenses (<?= htmlspecialchars($months[0]) ?> to <?= htmlspecialchars(end($months)) ?>) &bull; Click the comment icon on any cell to view or add notes.</p>
+        <p class="text-muted small mb-0">Academic year expenses (<?= htmlspecialchars($months[0]) ?> to <?= htmlspecialchars(end($months)) ?>) &bull; Click the comment icon on any cell for notes, or the clock icon to view row edit history.</p>
     </div>
     <button class="btn btn-outline-primary btn-sm" data-bs-toggle="modal" data-bs-target="#addCatModal">
         <i class="bi bi-plus-circle me-1"></i>Add Expense Category
@@ -190,11 +251,17 @@ include 'includes/header.php';
 
 <form method="POST">
     <div class="card shadow-sm border-0">
-        <div class="card-header bg-white d-flex justify-content-between align-items-center py-2">
+        <div class="card-header bg-white d-flex flex-wrap justify-content-between align-items-center py-2 gap-2">
             <span class="fw-semibold small">Expense Grid (₹)</span>
-            <button type="submit" name="save_matrix" class="btn btn-primary btn-sm">
-                <i class="bi bi-save me-1"></i>Save All Expenses
-            </button>
+            <div class="d-flex align-items-center gap-3">
+                <div class="form-check form-switch mb-0">
+                    <input class="form-check-input" type="checkbox" id="toggleExpenseTracker" checked>
+                    <label class="form-check-label small fw-semibold" for="toggleExpenseTracker">Show Added/Edited Tracker</label>
+                </div>
+                <button type="submit" name="save_matrix" class="btn btn-primary btn-sm">
+                    <i class="bi bi-save me-1"></i>Save All Expenses
+                </button>
+            </div>
         </div>
         <div class="table-responsive">
             <table class="table table-bordered table-hover table-sm align-middle mb-0 small">
@@ -206,6 +273,7 @@ include 'includes/header.php';
                             <th class="text-end"><?= htmlspecialchars($m) ?></th>
                         <?php endforeach; ?>
                         <th class="text-end">Total</th>
+                        <th class="audit-col">Added / Edited By</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -215,6 +283,11 @@ include 'includes/header.php';
                     foreach ($categories as $cat):
                         $rowTotal = 0.0;
                         $catId = (int)$cat['id'];
+                        $rowLogs = $auditMap[$catId] ?? [];
+                        $logCount = count($rowLogs);
+                        $createdBy = trim((string)($cat['created_by'] ?? ''));
+                        $updatedBy = trim((string)($cat['updated_by'] ?? ''));
+                        $updatedFmt = formatAuditTimestamp($cat['updated_at'] ?? null);
                     ?>
                     <tr>
                         <td><?= (int)$cat['s_no'] ?></td>
@@ -248,6 +321,29 @@ include 'includes/header.php';
                         <?php endforeach; ?>
                         <?php $grandTotal += $rowTotal; ?>
                         <td class="text-end fw-bold"><?= formatINR($rowTotal) ?></td>
+                        <td class="audit-col text-nowrap">
+                            <div class="d-flex align-items-center justify-content-between gap-2">
+                                <div class="lh-sm" style="font-size:0.75rem;">
+                                    <?php if ($updatedBy !== ''): ?>
+                                        <div><span class="text-muted">Edited:</span> <strong><?= htmlspecialchars($updatedBy) ?></strong></div>
+                                        <?php if ($updatedFmt !== ''): ?>
+                                            <div class="text-muted"><?= htmlspecialchars($updatedFmt) ?></div>
+                                        <?php endif; ?>
+                                    <?php elseif ($createdBy !== ''): ?>
+                                        <div><span class="text-muted">Added:</span> <strong><?= htmlspecialchars($createdBy) ?></strong></div>
+                                    <?php else: ?>
+                                        <span class="text-muted fst-italic">Not tracked yet</span>
+                                    <?php endif; ?>
+                                </div>
+                                <button type="button"
+                                        class="btn btn-sm btn-outline-secondary py-0 px-1 audit-history-btn"
+                                        data-entity-id="<?= $catId ?>"
+                                        data-entity-title="<?= htmlspecialchars($cat['name']) ?>"
+                                        title="View edit history">
+                                    <i class="bi bi-clock-history"></i><?php if ($logCount > 0): ?> <span class="ms-1"><?= $logCount ?></span><?php endif; ?>
+                                </button>
+                            </div>
+                        </td>
                     </tr>
                     <?php endforeach; ?>
                 </tbody>
@@ -258,6 +354,7 @@ include 'includes/header.php';
                             <td class="text-end"><?= formatINR($colTotals[$m]) ?></td>
                         <?php endforeach; ?>
                         <td class="text-end"><?= formatINR($grandTotal) ?></td>
+                        <td class="audit-col"></td>
                     </tr>
                 </tfoot>
             </table>
@@ -316,12 +413,100 @@ include 'includes/header.php';
     </div>
 </div>
 
+<!-- Row Edit History Modal -->
+<div class="modal fade" id="auditHistoryModal" tabindex="-1">
+    <div class="modal-dialog modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <div>
+                    <h5 class="modal-title mb-0"><i class="bi bi-clock-history me-2 text-primary"></i>Row Activity History</h5>
+                    <div class="text-muted small" id="auditModalSubtitle"></div>
+                </div>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div id="auditHistoryBody" class="d-flex flex-column gap-2"></div>
+            </div>
+        </div>
+    </div>
+</div>
+
 <script>
 document.addEventListener('DOMContentLoaded', () => {
     const commentsMap = <?= json_encode($commentsMap, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) ?>;
+    const auditMap = <?= json_encode($auditMap, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) ?>;
     const csrfToken = <?= json_encode(csrfToken()) ?>;
     const postUrl = <?= json_encode(ayUrl('expenses.php', [], $ay)) ?>;
 
+    // Show/Hide Tracker toggle
+    const trackerToggle = document.getElementById('toggleExpenseTracker');
+    const trackerKey = 'lm_show_expense_tracker';
+    function applyTrackerVisibility(visible) {
+        document.querySelectorAll('.audit-col').forEach(el => {
+            el.classList.toggle('d-none', !visible);
+        });
+    }
+    const savedPref = localStorage.getItem(trackerKey);
+    if (savedPref !== null) {
+        trackerToggle.checked = savedPref === '1';
+    }
+    applyTrackerVisibility(trackerToggle.checked);
+    trackerToggle.addEventListener('change', () => {
+        localStorage.setItem(trackerKey, trackerToggle.checked ? '1' : '0');
+        applyTrackerVisibility(trackerToggle.checked);
+    });
+
+    // Audit History Modal
+    const auditModal = new bootstrap.Modal(document.getElementById('auditHistoryModal'));
+    const auditSubtitle = document.getElementById('auditModalSubtitle');
+    const auditBody = document.getElementById('auditHistoryBody');
+
+    document.querySelectorAll('.audit-history-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const eid = btn.dataset.entityId;
+            const logs = auditMap[eid] || [];
+            auditSubtitle.textContent = btn.dataset.entityTitle + ' (AY <?= htmlspecialchars($ayLabel, ENT_QUOTES) ?>)';
+            auditBody.innerHTML = '';
+
+            if (logs.length === 0) {
+                const empty = document.createElement('div');
+                empty.className = 'text-muted small fst-italic py-3 text-center';
+                empty.textContent = 'No tracked edits recorded for this row yet.';
+                auditBody.appendChild(empty);
+            } else {
+                logs.forEach(log => {
+                    const card = document.createElement('div');
+                    card.className = 'border rounded p-2 bg-light';
+
+                    const top = document.createElement('div');
+                    top.className = 'd-flex justify-content-between align-items-center mb-1';
+
+                    const who = document.createElement('span');
+                    who.className = 'small fw-semibold';
+                    who.textContent = (log.action_type || 'edited').toUpperCase() + ' by ' + (log.performed_by || 'Unknown');
+
+                    const when = document.createElement('span');
+                    when.className = 'text-muted';
+                    when.style.fontSize = '0.75rem';
+                    when.textContent = log.performed_at_fmt || '';
+
+                    top.appendChild(who);
+                    top.appendChild(when);
+
+                    const details = document.createElement('div');
+                    details.className = 'small text-dark';
+                    details.textContent = log.details || '';
+
+                    card.appendChild(top);
+                    card.appendChild(details);
+                    auditBody.appendChild(card);
+                });
+            }
+            auditModal.show();
+        });
+    });
+
+    // Cell Comments Modal
     const modalEl = document.getElementById('commentModal');
     const commentModal = new bootstrap.Modal(modalEl);
     const subtitleEl = document.getElementById('commentModalSubtitle');
