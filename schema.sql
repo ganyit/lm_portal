@@ -263,3 +263,16 @@ INSERT INTO `user_permissions` (`user_id`, `page_key`) VALUES
 (1, 'misc.php'),
 (1, 'import_csv.php'),
 (1, 'users.php');
+
+-- 9. Per-Cell Expense Comments
+CREATE TABLE IF NOT EXISTS `expense_comments` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `academic_year` VARCHAR(20) NOT NULL DEFAULT '26-27',
+  `category_id` INT NOT NULL,
+  `month_code` VARCHAR(10) NOT NULL,
+  `comment_text` TEXT NOT NULL,
+  `created_by` VARCHAR(100) NOT NULL DEFAULT '',
+  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_exp_comment_lookup` (`academic_year`, `category_id`, `month_code`),
+  FOREIGN KEY (`category_id`) REFERENCES `expense_categories`(`id`) ON DELETE CASCADE
+) ENGINE=InnoDB;
